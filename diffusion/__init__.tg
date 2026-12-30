@@ -1,0 +1,6 @@
+# Sampling for latent diffusion models in pure Tigr: seeded noise as PyTorch draws it, the DPM++ 2M,
+# Euler, Euler ancestral and DDIM samplers as diffusers computes them, classifier-free guidance and
+# the conversion of decoded images. Model inference is the caller's (e.g. tigr_onnxruntime).
+from diffusion.noise import Generator, randn
+from diffusion.schedulers import Scheduler, SchedulerConfig, alphas_cumprod, guide
+from diffusion.images import rgb_from_chw, chw_from_rgb, LATENT_SCALE

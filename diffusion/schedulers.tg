@@ -1,0 +1,386 @@
+# Samplers of latent diffusion, as the schedulers of `diffusers` compute them:
+# "dpmpp_2m" (DPMSolverMultistepScheduler), "euler" (EulerDiscrete), "euler_a" (EulerAncestralDiscrete)
+# and "ddim" (DDIMScheduler, eta 0).
+import math
+import mem
+
+from diffusion.noise import Generator
+
+_RHO: float = 7.0
+
+
+class SchedulerConfig:
+    """The defaults are those of Stable Diffusion 1.5."""
+
+    train_steps: int
+    beta_start: float
+    beta_end: float
+    beta_schedule: str          # "scaled_linear", "linear" or "squaredcos_cap_v2"
+    prediction: str             # "epsilon", "v_prediction" or "sample"
+    spacing: str                # "linspace", "leading", "trailing"; "" for the sampler's default
+    steps_offset: int           # added by "leading"
+    karras: bool                # Karras sigmas ("dpmpp_2m" and "euler")
+
+    def __init__(self) -> None:
+        self.train_steps = 1000
+        self.beta_start = 0.00085
+        self.beta_end = 0.012
+        self.beta_schedule = "scaled_linear"
+        self.prediction = "epsilon"
+        self.spacing = ""
+        self.steps_offset = 1
+        self.karras = False
+
+
+def _f32(value: float, cell: int) -> float:
+    mem.write_f32(cell, value)
+    return mem.read_f32(cell)
+
+
+def _bar(t: float) -> float:
+    c: float = math.cos((t + 0.008) / 1.008 * 1.5707963267948966)
+    return c * c
+
+
+def alphas_cumprod(c: SchedulerConfig) -> list[float]:
+    """The cumulative alpha product of each training step (float32 steps, as diffusers)."""
+    n: int = c.train_steps
+    if n < 2:
+        raise ValueError("train_steps must be at least 2")
+    cell: int = mem.alloc(8)
+    out: list[float] = []
+    product: float = 1.0
+    lo: float = c.beta_start
+    hi: float = c.beta_end
+    if c.beta_schedule == "scaled_linear":
+        lo = _f32(math.sqrt(lo), cell)
+        hi = _f32(math.sqrt(hi), cell)
+    elif c.beta_schedule != "linear" and c.beta_schedule != "squaredcos_cap_v2":
+        mem.free(cell)
+        raise ValueError("unknown beta_schedule " + c.beta_schedule)
+    step: float = (hi - lo) / float(n - 1)
+    for i in range(n):
+        beta: float = 0.0
+        if c.beta_schedule == "squaredcos_cap_v2":
+            beta = 1.0 - _bar(float(i + 1) / float(n)) / _bar(float(i) / float(n))
+            if beta > 0.999:
+                beta = 0.999
+            beta = _f32(beta, cell)
+        else:
+            # torch.linspace fills the upper half from the end
+            value: float = lo + step * float(i)
+            if i >= n // 2:
+                value = hi - step * float(n - i - 1)
+            beta = _f32(value, cell)
+            if c.beta_schedule == "scaled_linear":
+                beta = _f32(beta * beta, cell)
+        product = _f32(product * _f32(1.0 - beta, cell), cell)
+        out.append(product)
+    mem.free(cell)
+    return out
+
+
+def guide(both: list[float], scale: float) -> list[float]:
+    """Classifier-free guidance of a batch of two predictions, unconditional first:
+    u + scale * (c - u)."""
+    half: int = len(both) // 2
+    out: list[float] = []
+    out.resize(half)
+    for i in range(half):
+        out[i] = both[i] + scale * (both[half + i] - both[i])
+    return out
+
+
+class Scheduler:
+    """Make it for a number of steps, start from `initial_noise`, then for i in 0 .. steps - 1: give
+    the model `scale_input(sample)` and `timesteps[i]`, and pass its (guided) output to `step`."""
+
+    kind: str
+    config: SchedulerConfig
+    steps: int
+    timesteps: list[float]
+    sigmas: list[float]         # steps + 1 values, the last 0 (empty for "ddim")
+    init_noise_sigma: float
+    index: int
+    _alphas: list[float]
+    _previous: list[float]
+
+    def __init__(self, kind: str, steps: int, config: SchedulerConfig | None = None) -> None:
+        """Raises ValueError for an unknown sampler or setting."""
+        if kind != "dpmpp_2m" and kind != "euler" and kind != "euler_a" and kind != "ddim":
+            raise ValueError("unknown sampler " + kind)
+        self.kind = kind + ""
+        if config is None:
+            self.config = SchedulerConfig()
+        else:
+            self.config = config
+        c: SchedulerConfig = self.config
+        if steps < 1 or steps >= c.train_steps:
+            raise ValueError("steps must be 1 .. train_steps - 1")
+        if c.prediction != "epsilon" and c.prediction != "v_prediction" and c.prediction != "sample":
+            raise ValueError("unknown prediction " + c.prediction)
+        if c.karras and kind != "dpmpp_2m" and kind != "euler":
+            raise ValueError("Karras sigmas are for dpmpp_2m and euler")
+        self.steps = steps
+        self._alphas = alphas_cumprod(c)
+        self.timesteps = []
+        self.sigmas = []
+        self.index = 0
+        self._previous = []
+        self.init_noise_sigma = 1.0
+        spacing: str = c.spacing + ""
+        if spacing == "":
+            spacing = "linspace"
+            if kind == "ddim":
+                spacing = "leading"
+        self._spaced(spacing)
+        if kind != "ddim":
+            self._make_sigmas(spacing)
+
+    def _spaced(self, spacing: str) -> None:
+        n: int = self.steps
+        total: int = self.config.train_steps
+        # the multistep solver leaves one point out of n + 1
+        points: int = n
+        if self.kind == "dpmpp_2m" and spacing != "trailing":
+            points = n + 1
+        for i in range(n):
+            t: float = 0.0
+            if spacing == "linspace":
+                if points > 1:
+                    t = float(total - 1) * float(points - 1 - i) / float(points - 1)
+                if self.kind == "dpmpp_2m" or self.kind == "ddim":
+                    t = float(int(round(t)))
+            elif spacing == "leading":
+                ratio: int = total // points
+                t = float((n - 1 - i) * ratio + self.config.steps_offset)
+                if self.kind == "dpmpp_2m":
+                    t = float((n - i) * ratio + self.config.steps_offset)
+            elif spacing == "trailing":
+                t = float(int(round(float(total) - float(i) * float(total) / float(n)))) - 1.0
+            else:
+                raise ValueError("unknown spacing " + spacing)
+            self.timesteps.append(t)
+
+    def _timestep_of(self, sigma: float, logs: list[float]) -> float:
+        """The training step whose sigma is `sigma`, interpolated in log space."""
+        target: float = math.log(sigma)
+        low: int = 0
+        high: int = len(logs) - 1
+        while low < high:
+            mid: int = (low + high + 1) // 2
+            if logs[mid] <= target:
+                low = mid
+            else:
+                high = mid - 1
+        if low > len(logs) - 2:
+            low = len(logs) - 2
+        w: float = (logs[low] - target) / (logs[low] - logs[low + 1])
+        if w < 0.0:
+            w = 0.0
+        if w > 1.0:
+            w = 1.0
+        return (1.0 - w) * float(low) + w * float(low + 1)
+
+    def _make_sigmas(self, spacing: str) -> None:
+        total: int = self.config.train_steps
+        train: list[float] = []
+        logs: list[float] = []
+        for a in self._alphas:
+            s: float = math.sqrt((1.0 - a) / a)
+            train.append(s)
+            logs.append(math.log(s))
+        n: int = self.steps
+        if self.config.karras:
+            top: float = math.pow(train[total - 1], 1.0 / _RHO)
+            bottom: float = math.pow(train[0], 1.0 / _RHO)
+            self.timesteps = []
+            for i in range(n):
+                ramp: float = 0.0
+                if n > 1:
+                    ramp = float(i) / float(n - 1)
+                sigma: float = math.pow(top + ramp * (bottom - top), _RHO)
+                self.sigmas.append(sigma)
+                t: float = self._timestep_of(sigma, logs)
+                if self.kind == "dpmpp_2m":
+                    t = float(int(round(t)))
+                self.timesteps.append(t)
+        else:
+            for t in self.timesteps:
+                low: int = int(t)
+                if low >= total - 1:
+                    self.sigmas.append(train[total - 1])
+                else:
+                    self.sigmas.append(train[low] + (t - float(low)) * (train[low + 1] - train[low]))
+        self.sigmas.append(0.0)
+        if self.kind != "dpmpp_2m":
+            largest: float = self.sigmas[0]
+            if spacing == "leading":
+                largest = math.sqrt(largest * largest + 1.0)
+            self.init_noise_sigma = largest
+
+    def set_start(self, index: int) -> None:
+        """Starts at step `index` instead of 0 (image to image: index = steps - int(steps * strength))."""
+        if index < 0 or index >= self.steps:
+            raise ValueError("start step out of range")
+        self.index = index
+        self._previous = []
+
+    def initial_noise(self, noise: list[float]) -> list[float]:
+        """The start sample of text to image from unit normal noise."""
+        out: list[float] = []
+        out.resize(len(noise))
+        for i in range(len(noise)):
+            out[i] = noise[i] * self.init_noise_sigma
+        return out
+
+    def add_noise(self, clean: list[float], noise: list[float]) -> list[float]:
+        """`clean` latents noised to the level of the current step (image to image)."""
+        if len(clean) != len(noise):
+            raise ValueError("clean and noise differ in size")
+        keep: float = 1.0
+        spread: float = 0.0
+        if self.kind == "ddim":
+            a: float = self._alphas[int(self.timesteps[self.index])]
+            keep = math.sqrt(a)
+            spread = math.sqrt(1.0 - a)
+        else:
+            s: float = self.sigmas[self.index]
+            spread = s
+            if self.kind == "dpmpp_2m":
+                keep = 1.0 / math.sqrt(s * s + 1.0)
+                spread = s * keep
+        out: list[float] = []
+        out.resize(len(clean))
+        for i in range(len(clean)):
+            out[i] = keep * clean[i] + spread * noise[i]
+        return out
+
+    def scale_input(self, sample: list[float]) -> list[float]:
+        """What the model is given for the current step."""
+        factor: float = 1.0
+        if self.kind == "euler" or self.kind == "euler_a":
+            s: float = self.sigmas[self.index]
+            factor = 1.0 / math.sqrt(s * s + 1.0)
+        out: list[float] = []
+        out.resize(len(sample))
+        for i in range(len(sample)):
+            out[i] = sample[i] * factor
+        return out
+
+    def step(self, output: list[float], sample: list[float], generator: Generator | None = None) -> list[float]:
+        """The sample of the next step from the model output. "euler_a" draws its noise from
+        `generator` (the one that made the start noise). Raises ValueError after the last step."""
+        if self.index >= self.steps:
+            raise ValueError("the scheduler has no step left")
+        if len(output) != len(sample):
+            raise ValueError("model output and sample differ in size")
+        if self.kind == "euler_a" and generator is None:
+            raise ValueError("euler_a needs a generator")
+        result: list[float] = self._next(output, sample, generator)
+        self.index += 1
+        return result
+
+    def _next(self, output: list[float], sample: list[float], generator: Generator | None) -> list[float]:
+        if self.kind == "ddim":
+            return self._ddim(output, sample)
+        if self.kind == "dpmpp_2m":
+            return self._multistep(output, sample)
+        noise: list[float] = []
+        if generator is not None and self.kind == "euler_a":
+            noise = generator.randn(len(sample))
+        return self._euler(output, sample, noise)
+
+    def _clean(self, output: list[float], sample: list[float], keep: float, spread: float) -> list[float]:
+        """The predicted clean sample; `sample` = keep * clean + spread * noise."""
+        out: list[float] = []
+        out.resize(len(sample))
+        kind: str = self.config.prediction
+        if kind == "epsilon":
+            for i in range(len(sample)):
+                out[i] = (sample[i] - spread * output[i]) / keep
+        elif kind == "v_prediction":
+            for i in range(len(sample)):
+                out[i] = keep * sample[i] - spread * output[i]
+        else:
+            for i in range(len(sample)):
+                out[i] = output[i]
+        return out
+
+    def _ddim(self, output: list[float], sample: list[float]) -> list[float]:
+        t: int = int(self.timesteps[self.index])
+        before: int = t - self.config.train_steps // self.steps
+        a: float = self._alphas[t]
+        # set_alpha_to_one is false for Stable Diffusion
+        b: float = self._alphas[0]
+        if before >= 0:
+            b = self._alphas[before]
+        keep: float = math.sqrt(a)
+        spread: float = math.sqrt(1.0 - a)
+        clean: list[float] = self._clean(output, sample, keep, spread)
+        out: list[float] = []
+        out.resize(len(sample))
+        next_keep: float = math.sqrt(b)
+        next_spread: float = math.sqrt(1.0 - b)
+        for i in range(len(sample)):
+            noise: float = (sample[i] - keep * clean[i]) / spread
+            out[i] = next_keep * clean[i] + next_spread * noise
+        return out
+
+    def _euler(self, output: list[float], sample: list[float], noise: list[float]) -> list[float]:
+        s: float = self.sigmas[self.index]
+        following: float = self.sigmas[self.index + 1]
+        keep: float = 1.0 / math.sqrt(s * s + 1.0)
+        kind: str = self.config.prediction
+        down: float = following
+        up: float = 0.0
+        if self.kind == "euler_a":
+            up = math.sqrt(following * following * (s * s - following * following) / (s * s))
+            down = math.sqrt(following * following - up * up)
+        out: list[float] = []
+        out.resize(len(sample))
+        for i in range(len(sample)):
+            clean: float = 0.0
+            if kind == "epsilon":
+                clean = sample[i] - s * output[i]
+            elif kind == "v_prediction":
+                clean = output[i] * (-s * keep) + sample[i] * keep * keep
+            else:
+                clean = output[i]
+            out[i] = sample[i] + (sample[i] - clean) / s * (down - s)
+        if up > 0.0:
+            for i in range(len(sample)):
+                out[i] = out[i] + noise[i] * up
+        return out
+
+    def _multistep(self, output: list[float], sample: list[float]) -> list[float]:
+        i: int = self.index
+        s: float = self.sigmas[i]
+        following: float = self.sigmas[i + 1]
+        # alpha = 1 / sqrt(1 + sigma^2), the noise level is sigma * alpha
+        keep: float = 1.0 / math.sqrt(s * s + 1.0)
+        spread: float = s * keep
+        clean: list[float] = self._clean(output, sample, keep, spread)
+        next_keep: float = 1.0 / math.sqrt(following * following + 1.0)
+        ratio: float = following * next_keep / spread
+        # exp(-h) - 1 with h = log(s) - log(following); -1 at the final zero sigma
+        gain: float = -1.0
+        if following > 0.0:
+            gain = following / s - 1.0
+        first_order: bool = len(self._previous) != len(sample) or following == 0.0
+        if i == self.steps - 1 and self.steps < 15:
+            first_order = True
+        out: list[float] = []
+        out.resize(len(sample))
+        if first_order:
+            for k in range(len(sample)):
+                out[k] = ratio * sample[k] - next_keep * gain * clean[k]
+        else:
+            h: float = math.log(s) - math.log(following)
+            back: float = math.log(self.sigmas[i - 1]) - math.log(s)
+            r: float = back / h
+            for k in range(len(sample)):
+                slope: float = (clean[k] - self._previous[k]) / r
+                out[k] = ratio * sample[k] - next_keep * gain * (clean[k] + 0.5 * slope)
+        self._previous = clean
+        return out

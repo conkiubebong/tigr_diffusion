@@ -1,0 +1,132 @@
+# Against noise from torch and samples from the diffusers schedulers (tests/data/golden.txt).
+#   daomai run --path <repo> --mem-stats tests/test_diffusion.tg <repo>/tests/data/golden.txt
+import fs
+import math
+import sys
+
+from diffusion import Generator, Scheduler, SchedulerConfig, randn, guide, rgb_from_chw, chw_from_rgb
+
+
+def require(ok: bool, what: str) -> None:
+    if not ok:
+        print("FAIL:", what)
+        sys.exit(1)
+
+
+def _numbers(text: str) -> list[float]:
+    out: list[float] = []
+    for part in text.strip().split(" "):
+        out.append(float(part))
+    return out
+
+
+def _worst(got: list[float], want: list[float]) -> float:
+    if len(got) != len(want):
+        return 1000000.0
+    worst: float = 0.0
+    for i in range(len(got)):
+        scale: float = math.fabs(want[i])
+        if scale < 1.0:
+            scale = 1.0
+        d: float = math.fabs(got[i] - want[i]) / scale
+        if d > worst:
+            worst = d
+    return worst
+
+
+def _run(line: str) -> float:
+    """Worst relative difference of one golden run."""
+    fields: list[str] = line.split("|")
+    head: list[str] = fields[0].split(" ")
+    c: SchedulerConfig = SchedulerConfig()
+    steps: int = int(head[2])
+    c.karras = head[3] == "1"
+    if head[4] != "-":
+        c.spacing = head[4] + ""
+    c.prediction = head[5] + ""
+    c.beta_schedule = head[6] + ""
+    strength: float = float(head[7])
+    kind: str = head[1] + ""
+    s: Scheduler = Scheduler(kind, steps, c)
+    gen: Generator = Generator(11)
+    noise: list[float] = gen.randn(24)
+    x: list[float] = []
+    if strength < 1.0:
+        s.set_start(steps - int(float(steps) * strength))
+        clean: list[float] = []
+        for i in range(24):
+            clean.append(-1.0 + 2.0 * float(i) / 23.0)
+        x = s.add_noise(clean, noise)
+    else:
+        x = s.initial_noise(noise)
+    for i in range(s.index, steps):
+        t: float = s.timesteps[i]
+        inp: list[float] = s.scale_input(x)
+        out: list[float] = []
+        for v in inp:
+            out.append(0.6 * v + 0.3 * math.cos(3.0 * v + t / 100.0))
+        x = s.step(out, x, gen)
+    worst: float = _worst(s.timesteps, _numbers(fields[1])) / 10.0
+    want: list[float] = _numbers(fields[3])
+    d: float = _worst(x, want)
+    if d > worst:
+        worst = d
+    init: float = math.fabs(s.init_noise_sigma - float(fields[2])) / float(fields[2])
+    if init > worst:
+        worst = init
+    return worst
+
+
+def main() -> None:
+    require(len(sys.argv) == 2, "arguments: <golden.txt>")
+    runs: int = 0
+    bad: int = 0
+    worst: float = 0.0
+    for raw in fs.read_text(sys.argv[1]).strip().split("\n"):
+        line: str = raw.strip()
+        if line.startswith("randn "):
+            head: list[str] = line.split(" ")
+            seed: int = int(head[1])
+            count: int = int(head[2])
+            all: list[float] = randn(seed, count)
+            stride: int = count // 40
+            if stride < 1:
+                stride = 1
+            picked: list[float] = []
+            i: int = 0
+            while i < count:
+                picked.append(all[i])
+                i += stride
+            want: list[float] = []
+            for k in range(3, len(head)):
+                want.append(float(head[k]))
+            d: float = _worst(picked, want)
+            require(d < 0.000002, "randn seed " + str(seed) + " differs by " + str(d))
+        else:
+            runs += 1
+            d: float = _run(line)
+            if d > worst:
+                worst = d
+            if d > 0.0002:
+                bad += 1
+                print("differs by", d, line.split("|")[0])
+    print("sampler runs", runs, "worst relative difference", worst)
+    require(bad == 0, "sampler runs")
+
+    both: list[float] = [1.0, 2.0, 3.0, 6.0]
+    mixed: list[float] = guide(both, 7.0)
+    require(mixed[0] == 15.0 and mixed[1] == 30.0, "guidance")
+    picture: list[int] = [0, 128, 255, 10, 20, 30]
+    back: list[int] = rgb_from_chw(chw_from_rgb(picture, 2, 1), 2, 1)
+    for i in range(6):
+        require(back[i] == picture[i], "rgb round trip")
+    message: str = ""
+    try:
+        Scheduler("heun", 10)
+    except ValueError as e:
+        message = str(e)
+    require(message != "", "unknown sampler")
+    print("ok")
+
+
+main()

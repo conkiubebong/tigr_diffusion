@@ -1,0 +1,12 @@
+{
+  "name": "tigr_diffusion",
+  "description": "Latent diffusion sampling in pure Tigr: seeded noise, DPM++ 2M, Euler, Euler ancestral, DDIM, guidance.",
+  "summary": "Schedulers and PyTorch-compatible seeded noise for Stable Diffusion style models, matching diffusers.",
+  "domain": "math-data",
+  "use_when": "Drive the denoising loop of a diffusion model from Tigr.",
+  "keywords": ["diffusion", "stable-diffusion", "scheduler", "sampler", "dpm-solver", "euler", "ddim"],
+  "latest": "",
+  "versions": {},
+  "imports": ["diffusion"],
+  "verified_targets": ["windows-x64"]
+}

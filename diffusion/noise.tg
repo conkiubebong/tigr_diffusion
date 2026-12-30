@@ -1,0 +1,78 @@
+# The random numbers of `torch.Generator().manual_seed(seed)` on the CPU: MT19937, and the normal
+# noise of `torch.randn` (float32, contiguous, at least 16 elements) by Box-Muller in blocks of 16.
+# The same seed gives the same start picture and the same ancestral noise as the PyTorch pipeline.
+import math
+
+_N: int = 624
+_M: int = 397
+_MASK32: int = 4294967295
+
+
+class Generator:
+    """Keeps its state from one call to the next, like a torch.Generator."""
+
+    state: list[int]
+    index: int
+
+    def __init__(self, seed: int) -> None:
+        x: int = seed & _MASK32
+        self.state = [x]
+        for i in range(1, _N):
+            x = (1812433253 * (x ^ (x >> 30)) + i) & _MASK32
+            self.state.append(x)
+        self.index = _N
+
+    def _twist(self) -> None:
+        for i in range(_N):
+            y: int = (self.state[i] & 2147483648) | (self.state[(i + 1) % _N] & 2147483647)
+            v: int = self.state[(i + _M) % _N] ^ (y >> 1)
+            if y & 1:
+                v = v ^ 2567483615
+            self.state[i] = v
+        self.index = 0
+
+    def next_u32(self) -> int:
+        if self.index >= _N:
+            self._twist()
+        y: int = self.state[self.index]
+        self.index += 1
+        y = y ^ (y >> 11)
+        y = y ^ ((y << 7) & 2636928640)
+        y = y ^ ((y << 15) & 4022730752)
+        return y ^ (y >> 18)
+
+    def uniform(self) -> float:
+        """In [0, 1), as PyTorch draws a float32: the low 24 bits."""
+        return float(self.next_u32() & 16777215) / 16777216.0
+
+    def randn(self, count: int) -> list[float]:
+        """`count` standard normal values. Raises ValueError below 16: PyTorch uses another method
+        for tensors that small."""
+        if count < 16:
+            raise ValueError("randn needs at least 16 values")
+        data: list[float] = []
+        data.resize(count)
+        for i in range(count):
+            data[i] = self.uniform()
+        at: int = 0
+        while at + 16 <= count:
+            _box_muller(data, at)
+            at += 16
+        if count % 16 != 0:
+            for i in range(count - 16, count):
+                data[i] = self.uniform()
+            _box_muller(data, count - 16)
+        return data
+
+
+def _box_muller(data: list[float], at: int) -> None:
+    for j in range(at, at + 8):
+        radius: float = math.sqrt(-2.0 * math.log(1.0 - data[j]))
+        theta: float = 6.283185307179586 * data[j + 8]
+        data[j] = radius * math.cos(theta)
+        data[j + 8] = radius * math.sin(theta)
+
+
+def randn(seed: int, count: int) -> list[float]:
+    """The first `count` normal values of a generator seeded with `seed`."""
+    return Generator(seed).randn(count)

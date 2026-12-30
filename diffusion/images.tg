@@ -1,0 +1,35 @@
+# Between a VAE's [3, height, width] planes in -1..1 and interleaved 8-bit RGB.
+
+# Stable Diffusion 1.x and 2.x: latents are multiplied by this after encoding, divided before decoding.
+LATENT_SCALE: float = 0.18215
+
+
+def rgb_from_chw(planes: list[float], width: int, height: int) -> list[int]:
+    """Row-major R, G, B samples, rounded as diffusers does. Raises ValueError on a size mismatch."""
+    count: int = width * height
+    if len(planes) != count * 3:
+        raise ValueError("expected 3 * width * height values")
+    out: list[int] = []
+    out.resize(count * 3)
+    for c in range(3):
+        for i in range(count):
+            v: float = planes[c * count + i] * 0.5 + 0.5
+            if v < 0.0:
+                v = 0.0
+            if v > 1.0:
+                v = 1.0
+            out[i * 3 + c] = int(round(v * 255.0))
+    return out
+
+
+def chw_from_rgb(samples: list[int], width: int, height: int) -> list[float]:
+    """The encoder input of an 8-bit RGB picture. Raises ValueError on a size mismatch."""
+    count: int = width * height
+    if len(samples) != count * 3:
+        raise ValueError("expected 3 * width * height samples")
+    out: list[float] = []
+    out.resize(count * 3)
+    for c in range(3):
+        for i in range(count):
+            out[c * count + i] = float(samples[i * 3 + c]) / 127.5 - 1.0
+    return out
