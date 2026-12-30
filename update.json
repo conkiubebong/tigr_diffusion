@@ -5,8 +5,15 @@
   "domain": "math-data",
   "use_when": "Drive the denoising loop of a diffusion model from Tigr.",
   "keywords": ["diffusion", "stable-diffusion", "scheduler", "sampler", "dpm-solver", "euler", "ddim"],
-  "latest": "",
-  "versions": {},
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_diffusion/releases/download/v0.1.0/tigr_diffusion-v0.1.0.zip",
+      "sha256": "1d97056110b2158381c21ab378e008b6982e538a96841800c3249461b99cadc9",
+      "date": "2026-12-30",
+      "dependencies": {}
+    }
+  },
   "imports": ["diffusion"],
   "verified_targets": ["windows-x64"]
 }
